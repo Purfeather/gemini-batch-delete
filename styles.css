@@ -78,6 +78,11 @@ html[data-gbd-theme='dark'] {
   user-select: none !important;
 }
 
+.gbd-select-mode .gbd-conv-target > a {
+  min-width: 0 !important;
+  flex: 1 1 auto !important;
+}
+
 .gbd-checkbox-wrap {
   display: inline-flex;
   align-items: center;

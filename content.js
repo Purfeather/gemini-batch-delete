@@ -18,15 +18,16 @@
     toast: 'gbd-toast',
   };
 
-  const MAIN_AREA = 'main, chat-window, bard-sidenav-content, mat-sidenav-content';
-  const NAV = 'bard-sidenav, side-navigation-v2, side-navigation-content, mat-sidenav, nav, aside, [role="navigation"]';
+  const MAIN_AREA =
+    'bard-sidenav-content, mat-sidenav-content, declared-route-island-page, [data-chat-island-root], [data-test-id="chat-container"], [data-chat-container], chat-window';
+  const NAV = 'bard-sidenav, [data-test-id="side-nav"], sidenav-island-host, mat-sidenav';
   const LIST = 'conversations-list, .chat-history-list, .conversation-items-container';
   const SIDEBAR = NAV + ', ' + LIST;
   const CONVERSATION = '[data-test-id="conversation"]';
   const EXPLICIT_CANDIDATE = CONVERSATION + ', gem-nav-list-item[data-conversation-id]';
   const FALLBACK_CANDIDATE = 'a[href*="/app/"], a[href*="/gem/"]';
   const CANDIDATE = EXPLICIT_CANDIDATE + ', ' + FALLBACK_CANDIDATE;
-  const TOGGLE = 'button[data-test-id="side-nav-menu-button"]';
+  const TOGGLE = 'button[data-test-id="side-nav-menu-button"], button[data-test-id="side-nav-close-button"]';
   const OWN_UI = '#gbd-toolbar, #gbd-confirm-overlay, #gbd-sidebar-trigger-wrap, #gbd-toast, .gbd-checkbox-wrap';
 
   const DELETE_ICON_NAMES = new Set(['delete', 'delete_outline', 'delete_forever']);
@@ -129,12 +130,14 @@
 
   function syncTheme() {
     const root = document.documentElement;
+    const islandRoot = document.querySelector('[data-root-style]');
+    const islandTheme = islandRoot?.getAttribute('data-root-style');
     const surfaces = [document.body, root];
-    let theme;
+    let theme = islandTheme === 'dark' || islandTheme === 'light' ? islandTheme : undefined;
     for (const el of surfaces) {
+      if (theme) break;
       if (el.classList.contains('dark-theme') || el.dataset.theme === 'dark') theme = 'dark';
       else if (el.classList.contains('light-theme') || el.dataset.theme === 'light') theme = 'light';
-      if (theme) break;
     }
     for (const el of surfaces) {
       if (theme) break;
@@ -176,9 +179,34 @@
   // Conversation Discovery & Identity
   // ---------------------------------------------------------------------------
 
+  const RESERVED_APP_SLUGS = new Set(['download', 'settings', 'extensions', 'gems', 'updates', 'faq']);
+
   function normalizeId(value) {
     const id = value?.replace(/^c_/, '');
-    return /^[a-zA-Z0-9_-]{4,}$/.test(id || '') ? id : null;
+    if (!id || RESERVED_APP_SLUGS.has(id.toLowerCase())) return null;
+    return /^[a-zA-Z0-9_-]{4,}$/.test(id) ? id : null;
+  }
+
+  function decodeJslogIds(jslog) {
+    if (!jslog) return [];
+    const found = [];
+    for (const m of jslog.matchAll(/\bc_([\w-]{6,})(?![\w-])/g)) {
+      const id = normalizeId(m[1]);
+      if (id) found.push(id);
+    }
+    for (const m of jslog.matchAll(/BardVeMetadataKey:([A-Za-z0-9+/=_-]+)/g)) {
+      try {
+        const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+        const decoded = atob(b64);
+        for (const dm of decoded.matchAll(/\bc_([\w-]{6,})(?![\w-])/g)) {
+          const id = normalizeId(dm[1]);
+          if (id) found.push(id);
+        }
+      } catch {
+        // Ignore non-base64 jslog metadata.
+      }
+    }
+    return found;
   }
 
   function routeId(href) {
@@ -198,10 +226,16 @@
     const ids = new Set();
     const nodes = new Set([row, convEl, ...row.querySelectorAll('a[href], [data-conversation-id]')]);
     for (const el of nodes) {
-      if (el.matches('a[href]')) ids.add(routeId(el.href));
-      if (el.hasAttribute('data-conversation-id')) ids.add(normalizeId(el.dataset.conversationId));
-      for (const m of (el.getAttribute('jslog') || '').matchAll(/\bc_([\w-]{6,})(?![\w-])/g)) {
-        ids.add(m[1]);
+      if (el.matches('a[href]')) {
+        const rid = routeId(el.href);
+        if (rid) ids.add(rid);
+      }
+      if (el.hasAttribute('data-conversation-id')) {
+        const did = normalizeId(el.dataset.conversationId);
+        if (did) ids.add(did);
+      }
+      for (const jid of decodeJslogIds(el.getAttribute('jslog') || '')) {
+        ids.add(jid);
       }
     }
     return ids.size === 1 ? [...ids][0] : null;
@@ -271,8 +305,10 @@
     const existing = document.getElementById(IDS.triggerWrap);
     const list = Array.from(document.querySelectorAll('conversations-list, .chat-history-list'))
       .find((el) => isElementVisible(el) && !el.closest(MAIN_AREA));
-    const insertBeforeNode = list || getVisibleConversations()[0]?.row;
-    if (!insertBeforeNode) return;
+    const firstRow = getVisibleConversations()[0]?.row;
+    const convNav = firstRow?.parentElement?.matches('nav') ? firstRow.parentElement : null;
+    const insertBeforeNode = list || convNav || firstRow;
+    if (!insertBeforeNode || !insertBeforeNode.parentElement) return;
     const anchorParent = insertBeforeNode.parentElement;
     if (existing) {
       if (existing.nextElementSibling !== insertBeforeNode) anchorParent.insertBefore(existing, insertBeforeNode);
@@ -802,10 +838,11 @@
     return more.length === 1 ? more[0] : null;
   }
 
+  const PORTAL = '[data-base-ui-portal], .cdk-overlay-pane, .cdk-overlay-container, message-dialog';
   const MENU =
     '[role="menu"], .mat-mdc-menu-panel, .mat-menu-panel, .cdk-overlay-pane:has([role="menuitem"], [data-test-id="delete-button"])';
   const DIALOG =
-    'mat-dialog-container, message-dialog, [role="dialog"], [role="alertdialog"], dialog[open], .cdk-overlay-pane:has([data-test-id="confirm-button"])';
+    '[role="dialog"], [role="alertdialog"], mat-dialog-container, message-dialog, dialog[open], .cdk-overlay-pane:has([data-test-id="confirm-button"])';
   const NOTICE = 'mat-snack-bar-container, [role="alert"], [role="status"]';
   const DELETE_WORD_RE = /删除|刪除|delete|削除|삭제|eliminar|supprimer|löschen|elimina|excluir|удалить/i;
   const BULK_HISTORY_RE =
@@ -838,8 +875,12 @@
         return panel === menu || panel.contains(menu) || menu.contains(panel);
       }
     }
-    if (menu.closest('.cdk-overlay-pane, .cdk-overlay-container')) return true;
-    // Fallback for popover or portal menus rendered outside CDK overlay container: check proximity.
+    const btnLabel = (button.getAttribute('aria-label') || '').trim();
+    const menuLabel = (menu.getAttribute('aria-label') || '').trim();
+    if (btnLabel && menuLabel) {
+      return btnLabel === menuLabel;
+    }
+    if (menu.closest(PORTAL)) return true;
     const br = button.getBoundingClientRect();
     const mr = menu.getBoundingClientRect();
     const dx = Math.max(0, mr.left - br.right, br.left - mr.right);
@@ -851,12 +892,21 @@
     return elements.filter((el) => !elements.some((other) => other !== el && el.contains(other)));
   }
 
-  function deleteItem(menu) {
+  function elementMatchesTargetIdIfEncoded(el, key) {
+    const attrId = el.getAttribute('data-conversation-id');
+    if (attrId && normalizeId(attrId) !== key) return false;
+    const jsIds = decodeJslogIds(el.getAttribute('jslog') || '');
+    if (jsIds.length > 0 && !jsIds.includes(key)) return false;
+    return true;
+  }
+
+  function deleteItem(menu, key) {
     const items = Array.from(
       menu.querySelectorAll('button, [role="menuitem"], .mat-mdc-menu-item, [data-test-id="delete-button"]')
     ).filter(isElementVisible);
     const matches = innermost(
       items.filter((item) => {
+        if (!elementMatchesTargetIdIfEncoded(item, key)) return false;
         if (item.matches('[data-test-id="delete-button"]')) {
           const label = getCleanTextWithoutIcons(item) || item.getAttribute('aria-label') || '';
           return !label || DELETE_LABEL_RE.test(label.trim()) || DELETE_WORD_RE.test(label.trim());
@@ -874,10 +924,9 @@
   }
 
   function confirmButton(dialog, key) {
-    if (!dialog.matches('mat-dialog-container, message-dialog, dialog[open]') &&
-        !dialog.closest('.cdk-overlay-pane, .cdk-overlay-container, message-dialog')) return null;
-    const targetId = dialog.getAttribute('data-conversation-id');
-    if (targetId && normalizeId(targetId) !== key) return null;
+    if (!dialog.matches('mat-dialog-container, message-dialog, dialog[open], [role="dialog"][aria-modal="true"]') &&
+        !dialog.closest(PORTAL)) return null;
+    if (!elementMatchesTargetIdIfEncoded(dialog, key)) return null;
     const heading = dialog.querySelector('h1, h2, h3, [role="heading"], [mat-dialog-title], .mat-mdc-dialog-title');
     const headingText = getCleanTextWithoutIcons(heading) || dialog.getAttribute('aria-label') || '';
     const fullText = getCleanTextWithoutIcons(dialog);
@@ -887,6 +936,7 @@
     const buttons = innermost(
       Array.from(dialog.querySelectorAll('button, [data-test-id="confirm-button"]')).filter((btn) => {
         if (!isElementVisible(btn) || !isButtonEnabled(btn)) return false;
+        if (!elementMatchesTargetIdIfEncoded(btn, key)) return false;
         const label = getCleanTextWithoutIcons(btn);
         if (CANCEL_LABEL_RE.test(label)) return false;
         if (DELETE_LABEL_RE.test(label)) return true;
@@ -937,8 +987,8 @@
         stableSince ||= Date.now();
         return Date.now() - stableSince >= 350;
       }
-      // Fallback when Gemini does not show a snackbar: require stable absence with live list.
-      const listStable = hadOtherItems ? remaining.length > 0 : Array.from(document.querySelectorAll(LIST)).some(isElementVisible);
+      // Fallback when Gemini does not show a snackbar: require stable absence with live sidebar/list.
+      const listStable = hadOtherItems ? remaining.length > 0 : sidebarAlive;
       if (!listStable) {
         stableSince = 0;
         return false;
@@ -958,10 +1008,12 @@
     let requested = false;
     let submitted = false;
 
-    function verifyTarget() {
+    function verifyTarget(allowInertModal = false) {
       signal.throwIfAborted();
-      if (location.pathname !== path || !row.contains(convEl) || !isElementVisible(row) ||
-          !isElementVisible(convEl) || !row.closest(SIDEBAR) || getConversationKey(convEl, row) !== key ||
+      const rowOk = allowInertModal
+        ? row.isConnected && convEl.isConnected && row.contains(convEl)
+        : row.contains(convEl) && isElementVisible(row) && isElementVisible(convEl);
+      if (location.pathname !== path || !rowOk || !row.closest(SIDEBAR) || getConversationKey(convEl, row) !== key ||
           (button && (!row.contains(button) || !isButtonEnabled(button)))) {
         throw new Error('target-changed');
       }
@@ -996,7 +1048,7 @@
         if (!panel || !menuBelongsTo(button, panel)) return null;
         if (menu && menu !== panel) throw new Error('overlay-conflict');
         menu = panel;
-        const match = deleteItem(menu);
+        const match = deleteItem(menu, key);
         if (!match && menu.querySelector('[role="menuitem"], button') && !menu.matches('[aria-busy="true"]')) {
           populatedAt ||= Date.now();
           if (Date.now() - populatedAt >= 350) throw new Error('no-delete');
@@ -1006,7 +1058,7 @@
       if (!item) throw new Error(menu ? 'no-delete' : 'no-menu');
 
       const beforeDialog = new Set(overlays().filter(isElementVisible));
-      if (newOverlay(beforeMenu, MENU) !== menu || !menuBelongsTo(button, menu) || deleteItem(menu) !== item) {
+      if (newOverlay(beforeMenu, MENU) !== menu || !menuBelongsTo(button, menu) || deleteItem(menu, key) !== item) {
         throw new Error('overlay-conflict');
       }
       verifyTarget();
@@ -1017,7 +1069,7 @@
         if (!candidate) return null;
         const btn = confirmButton(candidate, key);
         if (!btn) return null;
-        verifyTarget();
+        verifyTarget(true);
         dialog = candidate;
         return btn;
       }, TIMING.confirmTimeoutMs, signal);
@@ -1026,7 +1078,7 @@
       }
       const beforeSubmit = snapshotNotices();
       const hadOtherItems = getVisibleConversations(true).some((item) => item.key !== key);
-      verifyTarget();
+      verifyTarget(true);
       submitted = true;
       confirm.click();
       return await removalConfirmed(target, beforeSubmit, beforeMenu, dialog, path, hadOtherItems, signal) ? 'deleted' : 'unknown';
@@ -1155,7 +1207,7 @@
           subtree: true,
           childList: true,
           attributes: true,
-          attributeFilter: ['class', 'href', 'jslog', 'data-conversation-id', 'aria-expanded', 'hidden', 'aria-hidden'],
+          attributeFilter: ['class', 'href', 'jslog', 'data-conversation-id', 'data-collapsed', 'data-root-style', 'aria-expanded', 'hidden', 'aria-hidden'],
         });
       }
     }
