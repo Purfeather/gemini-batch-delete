@@ -18,11 +18,14 @@
     toast: 'gbd-toast',
   };
 
-  const NAV = 'bard-sidenav, side-navigation-v2, nav, aside, [role="navigation"]';
-  const LIST = 'conversations-list, .chat-history-list, .chat-history, .conversation-items-container';
+  const MAIN_AREA = 'main, chat-window, bard-sidenav-content, mat-sidenav-content';
+  const NAV = 'bard-sidenav, side-navigation-v2, side-navigation-content, mat-sidenav, nav, aside, [role="navigation"]';
+  const LIST = 'conversations-list, .chat-history-list, .conversation-items-container';
   const SIDEBAR = NAV + ', ' + LIST;
   const CONVERSATION = '[data-test-id="conversation"]';
-  const CANDIDATE = CONVERSATION + ', gem-nav-list-item[data-conversation-id], a[href*="/app/"], a[href*="/gem/"]';
+  const EXPLICIT_CANDIDATE = CONVERSATION + ', gem-nav-list-item[data-conversation-id]';
+  const FALLBACK_CANDIDATE = 'a[href*="/app/"], a[href*="/gem/"]';
+  const CANDIDATE = EXPLICIT_CANDIDATE + ', ' + FALLBACK_CANDIDATE;
   const TOGGLE = 'button[data-test-id="side-nav-menu-button"]';
   const OWN_UI = '#gbd-toolbar, #gbd-confirm-overlay, #gbd-sidebar-trigger-wrap, #gbd-toast, .gbd-checkbox-wrap';
 
@@ -204,11 +207,21 @@
     return ids.size === 1 ? [...ids][0] : null;
   }
 
+  function isReasonableRowBox(el) {
+    if (!el || !el.isConnected) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 40 && rect.width <= 600 && rect.height >= 16 && rect.height <= 140;
+  }
+
   function resolveSingleRowContainer(convEl) {
     let row = convEl;
     for (let depth = 0; depth < 4; depth++) {
       const parent = row.parentElement;
-      if (!parent || (parent.matches(SIDEBAR) && !parent.matches('.conversation-items-container'))) break;
+      if (!parent || parent.matches(MAIN_AREA) || parent.querySelector(MAIN_AREA)) break;
+      if (parent.matches(SIDEBAR) && !parent.matches('.conversation-items-container')) break;
+      if (parent.querySelector('conversations-list, .chat-history-list')) break;
+      const rect = parent.getBoundingClientRect();
+      if (rect.width > 600 || rect.height > 140) break;
       const candidates = parent.querySelectorAll(CANDIDATE);
       if (Array.from(candidates).some((el) => !el.contains(convEl) && !convEl.contains(el))) break;
       if (parent.matches('.conversation-items-container, li, conversation-item, gem-nav-list-item, [data-test-id="conversation-item"]') ||
@@ -229,12 +242,21 @@
 
   function getVisibleConversations(includeHidden = false) {
     const items = new Map();
-    for (const el of document.querySelectorAll(`:is(${SIDEBAR}) :is(${CANDIDATE})`)) {
-      if (el.closest('chat-window') || (el.closest('main') && !el.closest(NAV))) continue;
-      if (el.closest('[data-test-id="new-chat-button"]') || (!includeHidden && !isElementVisible(el))) continue;
+    const explicitNodes = Array.from(document.querySelectorAll(`:is(${SIDEBAR}) :is(${EXPLICIT_CANDIDATE})`))
+      .filter((el) => !el.closest(MAIN_AREA));
+    const sourceNodes = explicitNodes.length > 0
+      ? explicitNodes
+      : Array.from(document.querySelectorAll(`:is(${LIST}) :is(${FALLBACK_CANDIDATE})`))
+          .filter((el) => !el.closest(MAIN_AREA));
+
+    for (const el of sourceNodes) {
+      if (el.closest(MAIN_AREA) || el.closest('[data-test-id="new-chat-button"]')) continue;
+      if (!includeHidden && !isElementVisible(el)) continue;
       const convEl = el.closest(CONVERSATION) || el.querySelector(CONVERSATION) || el;
-      if (!includeHidden && convEl !== el && !isElementVisible(convEl)) continue;
+      if (convEl.closest(MAIN_AREA)) continue;
+      if (!includeHidden && (!isElementVisible(convEl) || !isReasonableRowBox(convEl))) continue;
       const row = resolveSingleRowContainer(convEl);
+      if (row.closest(MAIN_AREA) || (!includeHidden && !isReasonableRowBox(row))) continue;
       const key = getConversationKey(convEl, row);
       if (key && !items.has(key)) items.set(key, { key, row, convEl });
     }
@@ -247,8 +269,8 @@
 
   function ensureSidebarTrigger() {
     const existing = document.getElementById(IDS.triggerWrap);
-    const list = Array.from(document.querySelectorAll('conversations-list, .chat-history-list, .chat-history'))
-      .find((el) => isElementVisible(el) && (!el.closest('main, chat-window') || el.closest(NAV)));
+    const list = Array.from(document.querySelectorAll('conversations-list, .chat-history-list'))
+      .find((el) => isElementVisible(el) && !el.closest(MAIN_AREA));
     const insertBeforeNode = list || getVisibleConversations()[0]?.row;
     if (!insertBeforeNode) return;
     const anchorParent = insertBeforeNode.parentElement;
