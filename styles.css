@@ -135,6 +135,11 @@ html[data-gbd-theme='dark'] .gbd-checkbox:checked::after {
   background: var(--gbd-primary-soft) !important;
 }
 
+.gbd-select-mode .gbd-row {
+  padding-left: 6px !important;
+  box-sizing: border-box !important;
+}
+
 .gbd-row.gbd-deleting {
   opacity: 0.55;
   background: var(--gbd-danger-soft) !important;
@@ -218,6 +223,15 @@ html[data-gbd-theme='dark'] .gbd-checkbox:checked::after {
 .gbd-btn:disabled {
   opacity: 0.42;
   cursor: not-allowed;
+}
+
+.gbd-btn:focus {
+  outline: none;
+}
+
+.gbd-btn:focus-visible {
+  outline: 2px solid var(--gbd-primary);
+  outline-offset: 2px;
 }
 
 .gbd-btn-ghost {

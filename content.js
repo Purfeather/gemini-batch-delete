@@ -953,7 +953,7 @@
 
   const ERROR_NOTICE_RE = /(?:无法删除|删除失败|出错|失败|error|failed|unable to delete|couldn'?t delete|something went wrong)/i;
 
-  async function removalConfirmed(target, before, beforeOverlays, dialog, path, hadOtherItems, signal) {
+  async function removalConfirmed(target, before, beforeOverlays, dialog, menu, path, hadOtherItems, signal) {
     let acknowledged = false;
     let stableSince = 0;
     return waitFor(() => {
@@ -966,7 +966,15 @@
       }
       const allowedRoute = location.pathname === path ||
         (routeId(path) === target.key && /^\/(?:u\/\d+\/)?app\/?$/.test(location.pathname));
-      if (!allowedRoute || overlays().some((el) => el !== dialog && !beforeOverlays.has(el) && isElementVisible(el))) {
+      const unexpectedModal = overlays().some(
+        (el) =>
+          el !== dialog &&
+          el !== menu &&
+          !beforeOverlays.has(el) &&
+          isElementVisible(el) &&
+          el.matches('[aria-modal="true"], mat-dialog-container, message-dialog, dialog[open]')
+      );
+      if (!allowedRoute || unexpectedModal) {
         throw new Error('overlay-conflict');
       }
       if (isElementVisible(dialog)) {
@@ -1081,7 +1089,7 @@
       verifyTarget(true);
       submitted = true;
       confirm.click();
-      return await removalConfirmed(target, beforeSubmit, beforeMenu, dialog, path, hadOtherItems, signal) ? 'deleted' : 'unknown';
+      return await removalConfirmed(target, beforeSubmit, beforeDialog, dialog, menu, path, hadOtherItems, signal) ? 'deleted' : 'unknown';
     } catch (err) {
       if (signal.aborted) return submitted ? 'unknown' : 'cancelled';
       if (err.message === 'no-delete') {
