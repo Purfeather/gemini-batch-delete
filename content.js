@@ -114,9 +114,13 @@
   function getCleanTextWithoutIcons(el) {
     if (!el) return '';
     const clone = el.cloneNode(true);
-    clone.querySelectorAll('mat-icon, svg, [aria-hidden="true"], .gbd-checkbox-wrap').forEach((n) => {
-      n.remove();
-    });
+    clone
+      .querySelectorAll(
+        'mat-icon, svg, [aria-hidden="true"], .gbd-checkbox-wrap, .google-symbols, .google-material-icons, .material-icons, .material-icons-outlined, .material-symbols-outlined, .material-symbols-rounded'
+      )
+      .forEach((n) => {
+        n.remove();
+      });
     return (clone.textContent || '').replace(/\s+/g, ' ').trim();
   }
 
@@ -776,66 +780,97 @@
     return more.length === 1 ? more[0] : null;
   }
 
-  const MENU = '[role="menu"], .mat-mdc-menu-panel, .mat-menu-panel';
-  const DIALOG = 'mat-dialog-container, [role="dialog"], [role="alertdialog"], dialog[open]';
+  const MENU =
+    '[role="menu"], .mat-mdc-menu-panel, .mat-menu-panel, .cdk-overlay-pane:has([role="menuitem"], [data-test-id="delete-button"])';
+  const DIALOG =
+    'mat-dialog-container, message-dialog, [role="dialog"], [role="alertdialog"], dialog[open], .cdk-overlay-pane:has([data-test-id="confirm-button"])';
   const NOTICE = 'mat-snack-bar-container, [role="alert"], [role="status"]';
+  const DELETE_WORD_RE = /删除|刪除|delete|削除|삭제|eliminar|supprimer|löschen|elimina|excluir|удалить/i;
+  const BULK_HISTORY_RE =
+    /\b(?:delete all|clear (?:all )?history|all activity)\b|删除全部(?:历史|对话|聊天)|删除所有(?:历史|对话|聊天)|清空(?:全部|所有)?历史|全部活动记录/i;
   const SUCCESS_RE = /^(?:已(?:成功)?删除(?:了)?(?:该)?(?:对话|聊天|会话)|(?:对话|聊天|会话)已(?:成功)?删除|已刪除(?:對話|聊天)|(?:chat|conversation) (?:was |has been )?(?:successfully )?deleted\b|(?:チャット|会話)を削除しました|(?:채팅|대화).*삭제되었습니다)/i;
 
   function overlays() {
-    const all = Array.from(document.querySelectorAll(MENU + ', ' + DIALOG));
-    // A Material container and its inner role="dialog" are one surface.
-    return all.filter((el) => !el.parentElement?.closest(MENU + ', ' + DIALOG));
+    const combined = MENU + ', ' + DIALOG;
+    const all = Array.from(document.querySelectorAll(combined)).filter((el) => !el.closest(OWN_UI));
+    // Collapse nested wrapper + inner role="menu"/role="dialog" into a single outermost surface.
+    return all.filter((el) => !el.parentElement?.closest(combined));
   }
 
   function newOverlay(before, selector, previous) {
-    const active = overlays().filter((el) => el !== previous && isElementVisible(el));
-    if (!active.length) return null;
-    if (active.length !== 1 || before.has(active[0]) || !active[0].matches(selector)) {
-      throw new Error('overlay-conflict');
-    }
-    return active[0];
+    const opened = overlays().filter(
+      (el) => el !== previous && !before.has(el) && isElementVisible(el)
+    );
+    if (!opened.length) return null;
+    const matched = opened.filter((el) => el.matches(selector));
+    if (matched.length === 1 && opened.length === 1) return matched[0];
+    if (matched.length > 1 || opened.length > 1) throw new Error('overlay-conflict');
+    return null;
   }
 
   function menuBelongsTo(button, menu) {
     const id = button.getAttribute('aria-controls');
-    const expanded = button.getAttribute('aria-expanded');
-    if (expanded === 'false') return false;
-    if (!id) {
-      return !!menu.closest('.cdk-overlay-pane, .cdk-overlay-container') &&
-        (expanded === 'true' || expanded === null);
+    if (id) {
+      const panel = document.getElementById(id);
+      if (panel) {
+        return panel === menu || panel.contains(menu) || menu.contains(panel);
+      }
     }
-    const panel = document.getElementById(id);
-    return !!panel && (panel === menu || menu.contains(panel) ||
-      (panel.matches('.cdk-overlay-pane') && panel.contains(menu)));
+    if (menu.closest('.cdk-overlay-pane, .cdk-overlay-container')) return true;
+    // Fallback for popover or portal menus rendered outside CDK overlay container: check proximity.
+    const br = button.getBoundingClientRect();
+    const mr = menu.getBoundingClientRect();
+    const dx = Math.max(0, mr.left - br.right, br.left - mr.right);
+    const dy = Math.max(0, mr.top - br.bottom, br.top - mr.bottom);
+    return dx < 420 && dy < 420;
+  }
+
+  function innermost(elements) {
+    return elements.filter((el) => !elements.some((other) => other !== el && el.contains(other)));
   }
 
   function deleteItem(menu) {
-    const items = Array.from(menu.querySelectorAll('button, [role="menuitem"], .mat-mdc-menu-item'))
-      .filter(isElementVisible);
-    const matches = items.filter((item) => {
-      const icon = item.querySelector('mat-icon');
-      const name = icon?.getAttribute('fonticon') || icon?.getAttribute('data-mat-icon-name') || icon?.textContent;
-      const label = getCleanTextWithoutIcons(item) || item.getAttribute('aria-label');
-      return label ? DELETE_LABEL_RE.test(label.trim()) :
-        item.matches('[data-test-id="delete-button"]') && DELETE_ICON_NAMES.has(name?.trim().toLowerCase());
-    });
+    const items = Array.from(
+      menu.querySelectorAll('button, [role="menuitem"], .mat-mdc-menu-item, [data-test-id="delete-button"]')
+    ).filter(isElementVisible);
+    const matches = innermost(
+      items.filter((item) => {
+        if (item.matches('[data-test-id="delete-button"]')) {
+          const label = getCleanTextWithoutIcons(item) || item.getAttribute('aria-label') || '';
+          return !label || DELETE_LABEL_RE.test(label.trim()) || DELETE_WORD_RE.test(label.trim());
+        }
+        const icon = item.querySelector('mat-icon, .google-symbols, .material-symbols-outlined, .material-icons');
+        const name = icon?.getAttribute('fonticon') || icon?.getAttribute('data-mat-icon-name') || icon?.textContent;
+        const label = getCleanTextWithoutIcons(item) || item.getAttribute('aria-label');
+        if (label) return DELETE_LABEL_RE.test(label.trim());
+        return DELETE_ICON_NAMES.has(name?.trim().toLowerCase());
+      })
+    );
     if (matches.length > 1) throw new Error('overlay-conflict');
     if (matches.length && isButtonEnabled(matches[0])) return matches[0];
     return null;
   }
 
   function confirmButton(dialog, key) {
-    if (!dialog.matches('mat-dialog-container, dialog[open]') &&
+    if (!dialog.matches('mat-dialog-container, message-dialog, dialog[open]') &&
         !dialog.closest('.cdk-overlay-pane, .cdk-overlay-container, message-dialog')) return null;
     const targetId = dialog.getAttribute('data-conversation-id');
     if (targetId && normalizeId(targetId) !== key) return null;
     const heading = dialog.querySelector('h1, h2, h3, [role="heading"], [mat-dialog-title], .mat-mdc-dialog-title');
-    const title = getCleanTextWithoutIcons(heading) || dialog.getAttribute('aria-label') ||
-      getCleanTextWithoutIcons(dialog);
-    if (!DELETE_CHAT_RE.test(title) || /\b(?:all|history)\b|全部|所有|历史记录|歷史記錄/i.test(title)) return null;
-    const buttons = Array.from(dialog.querySelectorAll('button')).filter((btn) =>
-      isElementVisible(btn) && isButtonEnabled(btn) &&
-      DELETE_LABEL_RE.test(getCleanTextWithoutIcons(btn)));
+    const headingText = getCleanTextWithoutIcons(heading) || dialog.getAttribute('aria-label') || '';
+    const fullText = getCleanTextWithoutIcons(dialog);
+    if (BULK_HISTORY_RE.test(headingText) || BULK_HISTORY_RE.test(fullText)) return null;
+    if (!DELETE_CHAT_RE.test(headingText) && !DELETE_WORD_RE.test(fullText)) return null;
+
+    const buttons = innermost(
+      Array.from(dialog.querySelectorAll('button, [data-test-id="confirm-button"]')).filter((btn) => {
+        if (!isElementVisible(btn) || !isButtonEnabled(btn)) return false;
+        const label = getCleanTextWithoutIcons(btn);
+        if (CANCEL_LABEL_RE.test(label)) return false;
+        if (DELETE_LABEL_RE.test(label)) return true;
+        return btn.matches('[data-test-id="confirm-button"]') && DELETE_WORD_RE.test(fullText);
+      })
+    );
     if (buttons.length > 1) throw new Error('overlay-conflict');
     return buttons[0] || null;
   }
@@ -846,7 +881,7 @@
 
   const ERROR_NOTICE_RE = /(?:无法删除|删除失败|出错|失败|error|failed|unable to delete|couldn'?t delete|something went wrong)/i;
 
-  async function removalConfirmed(target, before, dialog, path, hadOtherItems, signal) {
+  async function removalConfirmed(target, before, beforeOverlays, dialog, path, hadOtherItems, signal) {
     let acknowledged = false;
     let stableSince = 0;
     return waitFor(() => {
@@ -859,7 +894,7 @@
       }
       const allowedRoute = location.pathname === path ||
         (routeId(path) === target.key && /^\/(?:u\/\d+\/)?app\/?$/.test(location.pathname));
-      if (!allowedRoute || overlays().some((el) => el !== dialog && isElementVisible(el))) {
+      if (!allowedRoute || overlays().some((el) => el !== dialog && !beforeOverlays.has(el) && isElementVisible(el))) {
         throw new Error('overlay-conflict');
       }
       if (isElementVisible(dialog)) {
@@ -924,8 +959,8 @@
       }, TIMING.actionsBtnTimeoutMs, signal);
       if (!button) throw new Error('no-button');
 
-      const beforeMenu = new Set(overlays());
-      if ([...beforeMenu].some(isElementVisible) || button.getAttribute('aria-expanded') === 'true' ||
+      const beforeMenu = new Set(overlays().filter(isElementVisible));
+      if (button.getAttribute('aria-expanded') === 'true' ||
           isElementVisible(document.getElementById(button.getAttribute('aria-controls') || ''))) {
         throw new Error('overlay-conflict');
       }
@@ -948,7 +983,7 @@
       }, TIMING.menuTimeoutMs, signal);
       if (!item) throw new Error(menu ? 'no-delete' : 'no-menu');
 
-      const beforeDialog = new Set(overlays());
+      const beforeDialog = new Set(overlays().filter(isElementVisible));
       if (newOverlay(beforeMenu, MENU) !== menu || !menuBelongsTo(button, menu) || deleteItem(menu) !== item) {
         throw new Error('overlay-conflict');
       }
@@ -972,7 +1007,7 @@
       verifyTarget();
       submitted = true;
       confirm.click();
-      return await removalConfirmed(target, beforeSubmit, dialog, path, hadOtherItems, signal) ? 'deleted' : 'unknown';
+      return await removalConfirmed(target, beforeSubmit, beforeMenu, dialog, path, hadOtherItems, signal) ? 'deleted' : 'unknown';
     } catch (err) {
       if (signal.aborted) return submitted ? 'unknown' : 'cancelled';
       if (err.message === 'no-delete') {
@@ -980,7 +1015,7 @@
         state.controller.abort();
       }
       if (err.message === 'overlay-conflict' || err.message === 'target-changed' || err.message === 'no-menu') {
-        state.progress.reason = '目标或菜单无法核实，请检查当前页面';
+        state.progress.reason = `目标或菜单无法核实 (${err.message})，请检查当前页面`;
         state.controller.abort();
       }
       return requested ? 'unknown' : 'failed';
