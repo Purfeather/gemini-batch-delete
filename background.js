@@ -1,25 +1,21 @@
 'use strict';
 
-const GEMINI_URL = 'https://gemini.google.com/app';
-
 chrome.action.onClicked.addListener(async (tab) => {
-  if (!tab || typeof tab.id !== 'number') {
-    await chrome.tabs.create({ url: GEMINI_URL });
-    return;
+  const tabId = tab?.id;
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+
+  let ok = false;
+  try {
+    const response = await chrome.tabs.sendMessage(tabId, { type: 'GBD_TOGGLE_SELECT_MODE' });
+    ok = response?.ok === true && typeof response.selectMode === 'boolean';
+  } catch {
+    // An unavailable content script does not tell us the URL or whether a reload is safe.
   }
 
-  try {
-    await chrome.tabs.sendMessage(tab.id, { type: 'GBD_TOGGLE_SELECT_MODE' });
-  } catch {
-    // Current tab is not gemini.google.com or the content script has not loaded yet.
-    if (tab.url && tab.url.startsWith('https://gemini.google.com/')) {
-      try {
-        await chrome.tabs.reload(tab.id);
-      } catch {
-        // Ignore reload failures.
-      }
-    } else {
-      await chrome.tabs.create({ url: GEMINI_URL });
-    }
-  }
+  const title = ok ? chrome.runtime.getManifest().action.default_title :
+    '无法连接。请打开 Gemini 网页，检查扩展的网站访问权限，保存输入后手动刷新并重试。';
+  await Promise.allSettled([
+    chrome.action.setBadgeText({ tabId, text: ok ? '' : '!' }),
+    chrome.action.setTitle({ tabId, title }),
+  ]);
 });

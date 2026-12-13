@@ -18,22 +18,19 @@
     toast: 'gbd-toast',
   };
 
-  const CONVERSATION_SELECTORS = [
-    '[data-test-id="conversation"]',
-    'conversations-list a[href*="/app/"]',
-    'conversations-list a[href*="/gem/"]',
-    '.conversation-items-container a[href*="/app/"]',
-    '.conversation-items-container a[href*="/gem/"]',
-    'bard-sidenav a[href*="/app/"]',
-    'side-navigation-v2 a[href*="/app/"]',
-    '[role="navigation"] a[href*="/app/"]',
-  ];
+  const NAV = 'bard-sidenav, side-navigation-v2, nav, aside, [role="navigation"]';
+  const LIST = 'conversations-list, .chat-history-list, .chat-history, .conversation-items-container';
+  const SIDEBAR = NAV + ', ' + LIST;
+  const CONVERSATION = '[data-test-id="conversation"]';
+  const CANDIDATE = CONVERSATION + ', gem-nav-list-item[data-conversation-id], a[href*="/app/"], a[href*="/gem/"]';
+  const TOGGLE = 'button[data-test-id="side-nav-menu-button"]';
+  const OWN_UI = '#gbd-toolbar, #gbd-confirm-overlay, #gbd-sidebar-trigger-wrap, #gbd-toast, .gbd-checkbox-wrap';
 
   const DELETE_ICON_NAMES = new Set(['delete', 'delete_outline', 'delete_forever']);
   const DELETE_LABEL_RE =
     /^(delete|删除|刪除|削除|삭제|eliminar|supprimer|löschen|elimina|excluir|удалить)$/i;
-  const CONFIRM_LABEL_RE =
-    /^(delete|删除|刪除|削除|삭제|confirm|确认|確認|eliminar|supprimer|löschen|elimina|excluir|удалить)$/i;
+  const DELETE_CHAT_RE =
+    /删除(?:此|该|这条|这个|这段|该条)?(?:对话|聊天|会话)|刪除(?:此|這個|這段)?(?:對話|聊天)|delete (?:this |the )?(?:chat|conversation)\b|(?:チャット|会話).*削除|(?:채팅|대화).*삭제|(?:eliminar|supprimer|elimina|excluir|удалить).*(?:chat|convers|discussion|диалог)|(?:chat|unterhaltung).*löschen/i;
   const CANCEL_LABEL_RE =
     /^(cancel|取消|キャンセル|취소|cancelar|annuler|abbrechen|annulla|отмена|close|关闭)$/i;
 
@@ -54,35 +51,43 @@
   const state = {
     selectMode: false,
     isDeleting: false,
-    stopRequested: false,
+    controller: null,
+    confirming: false,
     selectedKeys: new Set(),
     lastToggledKey: null,
-    autoKeyCounter: 0,
     toastTimer: null,
     syncTimer: null,
-    progress: {
-      current: 0,
-      total: 0,
-      deleted: 0,
-      failed: 0,
-      currentTitle: '',
-    },
+    progress: null,
   };
 
   // ---------------------------------------------------------------------------
   // Utilities
   // ---------------------------------------------------------------------------
 
-  function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+  function sleep(ms, signal) {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      function onAbort() {
+        clearTimeout(timer);
+        reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  function setText(el, value) {
+    if (el.textContent !== value) el.textContent = value;
   }
 
   function isElementVisible(el) {
-    if (!el || !el.isConnected) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
-      return false;
-    }
+    if (!el || !el.isConnected || el.closest('[hidden]')) return false;
+    if (el.checkVisibility && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   }
@@ -94,13 +99,15 @@
     return true;
   }
 
-  async function waitFor(predicate, timeoutMs, intervalMs = TIMING.pollIntervalMs) {
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
+  async function waitFor(predicate, timeoutMs, signal) {
+    const deadline = Date.now() + timeoutMs;
+    do {
+      signal?.throwIfAborted();
       const result = predicate();
       if (result) return result;
-      await sleep(intervalMs);
-    }
+      await sleep(TIMING.pollIntervalMs, signal);
+    } while (Date.now() < deadline);
+    signal?.throwIfAborted();
     return null;
   }
 
@@ -113,34 +120,25 @@
     return (clone.textContent || '').replace(/\s+/g, ' ').trim();
   }
 
-  function detectDarkTheme() {
-    const body = document.body;
-    const root = document.documentElement;
-    if (!body) return false;
-
-    if (
-      body.classList.contains('dark-theme') ||
-      root.classList.contains('dark-theme') ||
-      body.getAttribute('data-theme') === 'dark'
-    ) {
-      return true;
-    }
-
-    const bg = window.getComputedStyle(body).backgroundColor;
-    const match = bg && bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-    if (match) {
-      const r = Number(match[1]);
-      const g = Number(match[2]);
-      const b = Number(match[3]);
-      const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
-      return luminance < 128;
-    }
-
-    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-  }
-
   function syncTheme() {
-    document.documentElement.dataset.gbdTheme = detectDarkTheme() ? 'dark' : 'light';
+    const root = document.documentElement;
+    const surfaces = [document.body, root];
+    let theme;
+    for (const el of surfaces) {
+      if (el.classList.contains('dark-theme') || el.dataset.theme === 'dark') theme = 'dark';
+      else if (el.classList.contains('light-theme') || el.dataset.theme === 'light') theme = 'light';
+      if (theme) break;
+    }
+    for (const el of surfaces) {
+      if (theme) break;
+      const bg = getComputedStyle(el).backgroundColor;
+      const match = bg.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/);
+      if (!match || Number(match[4]) === 0) continue;
+      const [, r, g, b] = match;
+      theme = 0.299 * r + 0.587 * g + 0.114 * b < 128 ? 'dark' : 'light';
+    }
+    theme ||= matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    if (root.dataset.gbdTheme !== theme) root.dataset.gbdTheme = theme;
   }
 
   function createSvgIcon(pathD, size = 16) {
@@ -171,89 +169,51 @@
   // Conversation Discovery & Identity
   // ---------------------------------------------------------------------------
 
-  function isValidConversationNode(el) {
-    if (!el || !el.isConnected) return false;
-    if (el.closest(`#${IDS.toolbar}, #${IDS.confirmOverlay}, #${IDS.triggerWrap}`)) return false;
-    if (el.closest('main, chat-window, .chat-history')) return false;
-    if (el.matches('[data-test-id="new-chat-button"]')) return false;
-
-    const href = el.getAttribute('href') || el.querySelector('a[href]')?.getAttribute('href') || '';
-    if (href && /^\/app\/?(\?.*)?$/.test(href)) return false;
-
-    const rect = el.getBoundingClientRect();
-    return rect.width > 20 && rect.height > 12;
+  function normalizeId(value) {
+    const id = value?.replace(/^c_/, '');
+    return /^[a-zA-Z0-9_-]{4,}$/.test(id || '') ? id : null;
   }
 
-  function queryRawConversationNodes() {
-    for (const selector of CONVERSATION_SELECTORS) {
-      const found = Array.from(document.querySelectorAll(selector)).filter(isValidConversationNode);
-      if (found.length > 0) {
-        return { nodes: found, selector };
-      }
+  function routeId(href) {
+    let url;
+    try {
+      url = new URL(href, location.href);
+    } catch {
+      return null;
     }
-    return { nodes: [], selector: CONVERSATION_SELECTORS[0] };
-  }
-
-  function resolveSingleRowContainer(convEl, selector) {
-    const preferredCandidates = [
-      convEl.closest('.conversation-items-container'),
-      convEl.closest('[data-test-id="conversation-item"]'),
-      convEl.closest('conversation-item'),
-      convEl.closest('li'),
-    ].filter(Boolean);
-
-    for (const candidate of preferredCandidates) {
-      if (candidate.querySelectorAll(selector).length === 1) {
-        return candidate;
-      }
-    }
-
-    // Walk up while parent still wraps strictly one conversation item and has an actions button sibling.
-    let current = convEl;
-    for (let depth = 0; depth < 3; depth++) {
-      const parent = current.parentElement;
-      if (!parent || parent === document.body) break;
-      if (parent.tagName.toLowerCase() === 'conversations-list') break;
-      const count = parent.querySelectorAll(selector).length;
-      if (count !== 1) break;
-      if (
-        parent.querySelector(
-          'button[data-test-id="actions-menu-button"], .conversation-actions-container, button[aria-haspopup="menu"]'
-        )
-      ) {
-        return parent;
-      }
-      current = parent;
-    }
-
-    return convEl;
+    if (url.origin !== location.origin) return null;
+    const match = url.pathname.match(/^\/(?:u\/\d+\/)?(?:app|gem\/[^/]+)\/([\w-]+)\/?$/);
+    return normalizeId(match?.[1]);
   }
 
   function getConversationKey(convEl, row) {
-    const existing = row.dataset.gbdKey || convEl.dataset.gbdKey;
-    if (existing) return existing;
-
-    const link = convEl.matches('a[href]') ? convEl : convEl.querySelector('a[href]') || row.querySelector('a[href]');
-    const href = link?.getAttribute('href') || '';
-    const hrefMatch = href.match(/\/(?:app|gem\/[^/]+)\/([a-zA-Z0-9_-]{4,})/);
-    if (hrefMatch) {
-      return `href:${hrefMatch[1]}`;
+    // Each independent source must identify the same conversation.
+    const ids = new Set();
+    const nodes = new Set([row, convEl, ...row.querySelectorAll('a[href], [data-conversation-id]')]);
+    for (const el of nodes) {
+      if (el.matches('a[href]')) ids.add(routeId(el.href));
+      if (el.hasAttribute('data-conversation-id')) ids.add(normalizeId(el.dataset.conversationId));
+      for (const m of (el.getAttribute('jslog') || '').matchAll(/\bc_([\w-]{6,})(?![\w-])/g)) {
+        ids.add(m[1]);
+      }
     }
+    return ids.size === 1 ? [...ids][0] : null;
+  }
 
-    const jslog = convEl.getAttribute('jslog') || row.getAttribute('jslog') || '';
-    const jslogMatch = jslog.match(/(c_[a-zA-Z0-9_-]{6,})/);
-    if (jslogMatch) {
-      return `jslog:${jslogMatch[1]}`;
+  function resolveSingleRowContainer(convEl) {
+    let row = convEl;
+    for (let depth = 0; depth < 4; depth++) {
+      const parent = row.parentElement;
+      if (!parent || (parent.matches(SIDEBAR) && !parent.matches('.conversation-items-container'))) break;
+      const candidates = parent.querySelectorAll(CANDIDATE);
+      if (Array.from(candidates).some((el) => !el.contains(convEl) && !convEl.contains(el))) break;
+      if (parent.matches('.conversation-items-container, li, conversation-item, gem-nav-list-item, [data-test-id="conversation-item"]') ||
+          parent.querySelector('button[data-test-id="actions-menu-button"], button[aria-haspopup="menu"]')) {
+        return parent;
+      }
+      row = parent;
     }
-
-    const convId =
-      convEl.getAttribute('data-conversation-id') || row.getAttribute('data-conversation-id');
-    if (convId) {
-      return `attr:${convId}`;
-    }
-
-    state.autoKeyCounter += 1;
-    return `dom:${state.autoKeyCounter}`;
+    return convEl;
   }
 
   function getConversationTitle(convEl, row) {
@@ -263,41 +223,18 @@
     return text || '未命名对话';
   }
 
-  function getVisibleConversations() {
-    const { nodes, selector } = queryRawConversationNodes();
-    const seenRows = new Set();
-    const seenKeys = new Set();
-    const items = [];
-
-    for (const convEl of nodes) {
-      const row = resolveSingleRowContainer(convEl, selector);
-      if (seenRows.has(row)) continue;
-      seenRows.add(row);
-
-      let key = getConversationKey(convEl, row);
-      if (seenKeys.has(key)) {
-        state.autoKeyCounter += 1;
-        key = `${key}#${state.autoKeyCounter}`;
-      }
-      seenKeys.add(key);
-
-      row.dataset.gbdKey = key;
-      convEl.dataset.gbdKey = key;
-
-      items.push({
-        key,
-        row,
-        convEl,
-        title: getConversationTitle(convEl, row),
-      });
+  function getVisibleConversations(includeHidden = false) {
+    const items = new Map();
+    for (const el of document.querySelectorAll(`:is(${SIDEBAR}) :is(${CANDIDATE})`)) {
+      if (el.closest('chat-window') || (el.closest('main') && !el.closest(NAV))) continue;
+      if (el.closest('[data-test-id="new-chat-button"]') || (!includeHidden && !isElementVisible(el))) continue;
+      const convEl = el.closest(CONVERSATION) || el.querySelector(CONVERSATION) || el;
+      if (!includeHidden && convEl !== el && !isElementVisible(convEl)) continue;
+      const row = resolveSingleRowContainer(convEl);
+      const key = getConversationKey(convEl, row);
+      if (key && !items.has(key)) items.set(key, { key, row, convEl });
     }
-
-    return items;
-  }
-
-  function findLiveConversationByKey(key) {
-    const items = getVisibleConversations();
-    return items.find((item) => item.key === key) || null;
+    return [...items.values()];
   }
 
   // ---------------------------------------------------------------------------
@@ -306,28 +243,16 @@
 
   function ensureSidebarTrigger() {
     const existing = document.getElementById(IDS.triggerWrap);
-    if (existing && existing.isConnected) {
+    const list = Array.from(document.querySelectorAll('conversations-list, .chat-history-list, .chat-history'))
+      .find((el) => isElementVisible(el) && (!el.closest('main, chat-window') || el.closest(NAV)));
+    const insertBeforeNode = list || getVisibleConversations()[0]?.row;
+    if (!insertBeforeNode) return;
+    const anchorParent = insertBeforeNode.parentElement;
+    if (existing) {
+      if (existing.nextElementSibling !== insertBeforeNode) anchorParent.insertBefore(existing, insertBeforeNode);
       updateTriggerVisualState();
       return;
     }
-
-    // Find best anchor inside the sidebar right above the conversations list.
-    const convList = document.querySelector('conversations-list');
-    let anchorParent = null;
-    let insertBeforeNode = null;
-
-    if (convList && convList.parentElement && isElementVisible(convList)) {
-      anchorParent = convList.parentElement;
-      insertBeforeNode = convList;
-    } else {
-      const items = getVisibleConversations();
-      if (items.length > 0 && items[0].row.parentElement) {
-        anchorParent = items[0].row.parentElement;
-        insertBeforeNode = items[0].row;
-      }
-    }
-
-    if (!anchorParent) return;
 
     const wrap = document.createElement('div');
     wrap.id = IDS.triggerWrap;
@@ -363,16 +288,15 @@
     btn.classList.toggle('gbd-active', state.selectMode);
     const label = btn.querySelector('.gbd-trigger-label');
     if (label) {
-      label.textContent = state.selectMode ? '退出批量删除' : '批量删除';
+      setText(label, state.isDeleting ? '停止删除' : state.selectMode ? '退出批量删除' : '批量删除');
     }
   }
 
   function tryExpandSidebarIfCollapsed() {
     if (getVisibleConversations().length > 0) return;
-    const menuBtn = document.querySelector(
-      'button[data-test-id="side-nav-menu-button"], button[aria-label*="Main menu" i], button[aria-label*="主菜单"], button[aria-label*="菜单"]'
-    );
-    if (menuBtn && isElementVisible(menuBtn) && isButtonEnabled(menuBtn)) {
+    const menuBtn = document.querySelector(TOGGLE);
+    if (menuBtn?.getAttribute('aria-expanded') === 'false' &&
+        isElementVisible(menuBtn) && isButtonEnabled(menuBtn)) {
       menuBtn.click();
     }
   }
@@ -386,18 +310,14 @@
     if (!state.selectMode) return;
 
     const items = getVisibleConversations();
-    const visibleKeySet = new Set(items.map((i) => i.key));
-
-    // Prune stale keys that are no longer in the DOM (e.g., deleted externally).
-    for (const key of Array.from(state.selectedKeys)) {
-      if (!visibleKeySet.has(key) && !state.isDeleting) {
-        state.selectedKeys.delete(key);
-      }
+    const active = new Set(items.map((item) => item.row));
+    for (const row of document.querySelectorAll('.gbd-row')) {
+      if (!active.has(row)) cleanupRow(row);
     }
 
     for (const { key, row, convEl } of items) {
-      row.classList.add('gbd-row');
-      convEl.classList.add('gbd-conv-target');
+      if (!row.classList.contains('gbd-row')) row.classList.add('gbd-row');
+      if (!convEl.classList.contains('gbd-conv-target')) convEl.classList.add('gbd-conv-target');
 
       let checkboxWrap = convEl.querySelector(':scope > .gbd-checkbox-wrap');
       if (!checkboxWrap) {
@@ -407,8 +327,7 @@
         const checkbox = document.createElement('input');
         checkbox.type = 'checkbox';
         checkbox.className = 'gbd-checkbox';
-        checkbox.tabIndex = -1;
-        checkbox.setAttribute('aria-label', '选择此对话');
+        checkbox.tabIndex = 0;
 
         checkboxWrap.appendChild(checkbox);
         convEl.prepend(checkboxWrap);
@@ -417,23 +336,26 @@
       const checkbox = checkboxWrap.querySelector('.gbd-checkbox');
       const isSelected = state.selectedKeys.has(key);
       if (checkbox) {
+        const label = '选择 ' + getConversationTitle(convEl, row);
+        if (checkbox.getAttribute('aria-label') !== label) checkbox.setAttribute('aria-label', label);
         checkbox.checked = isSelected;
         checkbox.disabled = state.isDeleting;
       }
       row.classList.toggle('gbd-selected', isSelected);
     }
 
-    renderToolbar(items.length);
+    renderToolbar(items);
+  }
+
+  function cleanupRow(row) {
+    row.querySelectorAll('.gbd-checkbox-wrap').forEach((el) => el.remove());
+    row.classList.remove('gbd-row', 'gbd-selected', 'gbd-deleting', 'gbd-conv-target');
+    row.querySelectorAll('.gbd-conv-target').forEach((el) => el.classList.remove('gbd-conv-target'));
   }
 
   function cleanupInjectedCheckboxes() {
-    document.querySelectorAll('.gbd-checkbox-wrap').forEach((el) => el.remove());
-    document.querySelectorAll('.gbd-row').forEach((el) => {
-      el.classList.remove('gbd-row', 'gbd-selected', 'gbd-deleting');
-    });
-    document.querySelectorAll('.gbd-conv-target').forEach((el) => {
-      el.classList.remove('gbd-conv-target');
-    });
+    document.querySelectorAll('.gbd-row').forEach(cleanupRow);
+    document.querySelectorAll('[data-gbd-key]').forEach((el) => el.removeAttribute('data-gbd-key'));
   }
 
   function enterSelectMode() {
@@ -459,8 +381,7 @@
   function exitSelectMode() {
     if (!state.selectMode) return;
     if (state.isDeleting) {
-      state.stopRequested = true;
-      showToast('正在停止批量删除…');
+      requestStop();
       return;
     }
 
@@ -484,6 +405,7 @@
   }
 
   function handleRowToggle(key, shiftKey) {
+    if (state.isDeleting || state.confirming) return;
     const items = getVisibleConversations();
     const currentIndex = items.findIndex((item) => item.key === key);
     if (currentIndex === -1) return;
@@ -518,11 +440,9 @@
   }
 
   function selectAllVisible() {
+    if (state.isDeleting || state.confirming) return;
     const items = getVisibleConversations();
-    if (items.length === 0) return;
-
-    const allSelected = items.every((item) => state.selectedKeys.has(item.key));
-    if (allSelected) {
+    if (!items.length || items.every((item) => state.selectedKeys.has(item.key))) {
       state.selectedKeys.clear();
     } else {
       for (const item of items) {
@@ -533,39 +453,58 @@
     syncCheckboxesAndRows();
   }
 
-  // Capture-phase click interceptor: active ONLY in select mode while not running automated deletion.
+  function requestStop() {
+    if (!state.isDeleting) return;
+    state.controller.abort();
+    renderToolbar();
+  }
+
+  function intercept(event) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
   function onDocumentClickCapture(event) {
-    if (!state.selectMode || state.isDeleting) return;
-
+    if (!state.selectMode || !(event.target instanceof Element)) return;
     const target = event.target;
-    if (!(target instanceof Element)) return;
-
-    // Allow clicks on our own UI controls.
-    if (target.closest(`#${IDS.toolbar}, #${IDS.confirmOverlay}, #${IDS.triggerWrap}, #${IDS.toast}`)) {
+    if (target.closest(`#${IDS.toolbar}, #${IDS.confirmOverlay}, #${IDS.triggerWrap}`)) return;
+    if (state.isDeleting) {
+      if (event.isTrusted && target.closest(SIDEBAR + ', ' + TOGGLE)) intercept(event);
       return;
     }
-
+    if (event.type !== 'click' && event.type !== 'auxclick') return;
     const row = target.closest('.gbd-row');
-    if (!row || !row.dataset.gbdKey) return;
-
-    event.preventDefault();
-    event.stopPropagation();
-    event.stopImmediatePropagation();
-
-    handleRowToggle(row.dataset.gbdKey, event.shiftKey);
+    if (!row) return;
+    intercept(event);
+    if (state.confirming) return;
+    const item = getVisibleConversations().find((entry) => entry.row === row);
+    if (item) handleRowToggle(item.key, event.shiftKey);
+    // A cancelled native checkbox click restores its old checked value.
+    if (target.matches('.gbd-checkbox')) scheduleSync();
   }
 
   function onDocumentKeyDown(event) {
-    if (!state.selectMode) return;
+    if (!state.selectMode || event.isComposing) return;
     if (event.key === 'Escape') {
-      if (document.getElementById(IDS.confirmOverlay)) {
-        event.preventDefault();
-        closeConfirmDialog();
-      } else if (!state.isDeleting) {
-        event.preventDefault();
-        exitSelectMode();
-      }
+      intercept(event);
+      if (event.repeat) return;
+      if (state.confirming) closeConfirmDialog();
+      else if (state.isDeleting) requestStop();
+      else exitSelectMode();
+      return;
     }
+    if (!(event.target instanceof Element) || ![' ', 'Enter'].includes(event.key)) return;
+    if (state.isDeleting && event.isTrusted && event.target.closest(SIDEBAR + ', ' + TOGGLE) &&
+        !event.target.closest('#' + IDS.triggerWrap)) {
+      intercept(event);
+      return;
+    }
+    const row = event.target.closest('.gbd-row');
+    if (!row || state.confirming || state.isDeleting) return;
+    intercept(event);
+    if (event.repeat) return;
+    const item = getVisibleConversations().find((entry) => entry.row === row);
+    if (item) handleRowToggle(item.key, event.shiftKey);
   }
 
   // ---------------------------------------------------------------------------
@@ -602,7 +541,7 @@
             <span data-gbd="stop-label">停止</span>
           </button>
         </div>
-        <div class="gbd-progress-track">
+        <div class="gbd-progress-track" role="progressbar" aria-label="批量删除进度" aria-valuemin="0" aria-valuenow="0">
           <div class="gbd-progress-fill" data-gbd="progress-fill"></div>
         </div>
       </div>
@@ -631,13 +570,7 @@
       exitSelectMode();
     });
 
-    stopBtn.addEventListener('click', () => {
-      if (!state.isDeleting) return;
-      state.stopRequested = true;
-      stopBtn.disabled = true;
-      const stopLabel = stopBtn.querySelector('[data-gbd="stop-label"]');
-      if (stopLabel) stopLabel.textContent = '正在停止…';
-    });
+    stopBtn.addEventListener('click', requestStop);
 
     document.body.appendChild(bar);
   }
@@ -646,7 +579,7 @@
     document.getElementById(IDS.toolbar)?.remove();
   }
 
-  function renderToolbar(totalVisible) {
+  function renderToolbar(items) {
     const bar = document.getElementById(IDS.toolbar);
     if (!bar) return;
 
@@ -661,97 +594,104 @@
       mainEl.hidden = true;
       progressWrap.hidden = false;
 
-      const { current, total, currentTitle } = state.progress;
-      const pct = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
-      const truncatedTitle =
-        currentTitle.length > 22 ? `${currentTitle.slice(0, 22)}…` : currentTitle;
-
+      const { completed, total, currentTitle } = state.progress;
+      const stopping = state.controller.signal.aborted;
       const progressText = bar.querySelector('[data-gbd="progress-text"]');
-      const progressFill = bar.querySelector('[data-gbd="progress-fill"]');
-      progressText.textContent = `正在删除 ${current} / ${total}${truncatedTitle ? `：${truncatedTitle}` : ''}`;
-      progressFill.style.width = `${pct}%`;
+      setText(progressText, `已处理 ${completed} / ${total}${currentTitle ? ' · ' + currentTitle : ''}`);
+      const track = bar.querySelector('[role="progressbar"]');
+      track.setAttribute('aria-valuemax', total);
+      track.setAttribute('aria-valuenow', completed);
+      bar.querySelector('[data-gbd="progress-fill"]').style.width = `${100 * completed / total}%`;
+      bar.querySelector('[data-gbd="stop"]').disabled = stopping;
+      setText(bar.querySelector('[data-gbd="stop-label"]'), stopping ? '正在停止…' : '停止');
       return;
     }
 
     mainEl.hidden = false;
     progressWrap.hidden = true;
-
-    const selectedCount = state.selectedKeys.size;
-    const visibleCount = typeof totalVisible === 'number' ? totalVisible : getVisibleConversations().length;
-
-    countEl.textContent =
-      visibleCount > 0 ? `已选 ${selectedCount} / ${visibleCount} 条` : '当前未检测到历史对话';
-
-    hintEl.textContent =
-      visibleCount > 0
-        ? '点击对话多选 · 支持 Shift 区间选择'
-        : '请先展开左侧边栏查看历史对话';
-
-    const allSelected = visibleCount > 0 && selectedCount >= visibleCount;
-    selectAllBtn.disabled = visibleCount === 0;
-    selectAllBtn.textContent = allSelected ? '取消全选' : '全选';
-
-    deleteBtn.disabled = selectedCount === 0;
-    const deleteLabel = bar.querySelector('[data-gbd="delete-label"]');
-    if (deleteLabel) {
-      deleteLabel.textContent = selectedCount > 0 ? `删除所选 (${selectedCount})` : '删除所选';
-    }
-
-    // Reset stop button for next run.
-    const stopBtn = bar.querySelector('[data-gbd="stop"]');
-    const stopLabel = bar.querySelector('[data-gbd="stop-label"]');
-    if (stopBtn) {
-      stopBtn.disabled = false;
-    }
-    if (stopLabel) {
-      stopLabel.textContent = '停止';
-    }
+    const selected = state.selectedKeys.size;
+    const visibleSelected = items.filter((item) => state.selectedKeys.has(item.key)).length;
+    const hidden = selected - visibleSelected;
+    setText(countEl, `已选 ${selected} 条 · 可选 ${items.length} 条`);
+    setText(hintEl, hidden ? `${hidden} 条暂不可见，请展开或滚动恢复` :
+      items.length ? '点击或空格勾选 · Shift 区间选择' : '请展开侧栏或等待可识别的对话');
+    selectAllBtn.disabled = !items.length && !selected;
+    setText(selectAllBtn, selected && visibleSelected === items.length ? '取消全选' : '全选');
+    deleteBtn.disabled = !selected || !!hidden;
+    setText(bar.querySelector('[data-gbd="delete-label"]'), selected ? `删除所选 (${selected})` : '删除所选');
   }
 
   function openConfirmDialog() {
-    closeConfirmDialog();
-    const count = state.selectedKeys.size;
-    if (count === 0) return;
+    if (state.confirming || state.isDeleting || !state.selectMode) return;
+    const path = location.pathname;
+    const current = routeId(location.href);
+    const confirmedTargets = Object.freeze(getVisibleConversations()
+      .filter(({ key }) => state.selectedKeys.has(key))
+      .map(({ key, convEl, row }) => Object.freeze({ key, title: getConversationTitle(convEl, row) }))
+      .sort((a, b) => Number(a.key === current) - Number(b.key === current)));
+    const count = confirmedTargets.length;
+    if (!count || count !== state.selectedKeys.size) {
+      syncCheckboxesAndRows();
+      showToast('所选对话已变化，请核对后重试', 'warn');
+      return;
+    }
 
-    const overlay = document.createElement('div');
+    const previousFocus = document.activeElement;
+    const overlay = document.createElement('dialog');
     overlay.id = IDS.confirmOverlay;
     overlay.className = 'gbd-modal-backdrop';
-    overlay.setAttribute('role', 'dialog');
-    overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'gbd-confirm-title');
 
     overlay.innerHTML = `
       <div class="gbd-modal">
         <h3 id="gbd-confirm-title" class="gbd-modal-title">确认永久删除 ${count} 条对话？</h3>
         <p class="gbd-modal-desc">
-          将依次通过 Gemini 原生删除流程永久移除选中的对话记录。此操作无法撤销，删除过程中可随时点击「停止」。
+          将通过 Gemini 逐条删除所选对话，无法撤销。停止可取消尚未提交的删除。
         </p>
         <div class="gbd-modal-actions">
-          <button type="button" class="gbd-btn gbd-btn-ghost" data-gbd="modal-cancel">取消</button>
+          <button type="button" autofocus class="gbd-btn gbd-btn-ghost" data-gbd="modal-cancel">取消</button>
           <button type="button" class="gbd-btn gbd-btn-danger" data-gbd="modal-confirm">确认删除 (${count})</button>
         </div>
       </div>
     `;
 
-    overlay.addEventListener('click', (e) => {
-      if (e.target === overlay) closeConfirmDialog();
-    });
-
-    overlay.querySelector('[data-gbd="modal-cancel"]').addEventListener('click', () => {
+    overlay.addEventListener('cancel', (event) => {
+      event.preventDefault();
       closeConfirmDialog();
     });
-
+    overlay.addEventListener('click', (event) => {
+      if (event.target === overlay || event.target.closest('[data-gbd="modal-cancel"]')) closeConfirmDialog();
+    });
     overlay.querySelector('[data-gbd="modal-confirm"]').addEventListener('click', () => {
+      if (!overlay.open || !state.confirming) return;
       closeConfirmDialog();
-      runBatchDelete();
+      if (location.pathname !== path) {
+        showToast('页面已切换，请重新确认', 'warn');
+        return;
+      }
+      runBatchDelete(confirmedTargets);
     });
-
+    overlay.addEventListener('close', () => {
+      if (overlay.isConnected) closeConfirmDialog();
+      if (previousFocus?.isConnected && !state.isDeleting && !state.confirming) previousFocus.focus();
+    }, { once: true });
     document.body.appendChild(overlay);
-    overlay.querySelector('[data-gbd="modal-confirm"]').focus();
+    state.confirming = true;
+    try {
+      overlay.showModal();
+      overlay.querySelector('[data-gbd="modal-cancel"]').focus();
+    } catch {
+      closeConfirmDialog();
+      showToast('无法打开确认框，请重试', 'warn');
+    }
   }
 
   function closeConfirmDialog() {
-    document.getElementById(IDS.confirmOverlay)?.remove();
+    const dialog = document.getElementById(IDS.confirmOverlay);
+    state.confirming = false;
+    dialog?.close();
+    dialog?.remove();
+    if (state.selectMode) scheduleSync();
   }
 
   function showToast(message, variant = 'info') {
@@ -814,16 +754,14 @@
     ];
 
     for (const sel of prioritySelectors) {
-      const btn = row.querySelector(sel);
-      if (btn && isButtonEnabled(btn) && !btn.closest('.gbd-checkbox-wrap')) {
-        return btn;
-      }
+      const buttons = Array.from(row.querySelectorAll(sel)).filter(isButtonEnabled);
+      if (buttons.length) return buttons.length === 1 ? buttons[0] : null;
     }
 
     // Fallback: look for any button inside the row with a more_vert / more_horiz icon.
     const buttons = Array.from(row.querySelectorAll('button'));
-    for (const btn of buttons) {
-      if (!isButtonEnabled(btn) || btn.closest('.gbd-checkbox-wrap')) continue;
+    const more = buttons.filter((btn) => {
+      if (!isButtonEnabled(btn)) return false;
       const icon = btn.querySelector('mat-icon');
       const iconName = (
         icon?.getAttribute('fonticon') ||
@@ -833,248 +771,294 @@
       )
         .trim()
         .toLowerCase();
-      if (iconName === 'more_vert' || iconName === 'more_horiz') {
-        return btn;
-      }
-    }
+      return iconName === 'more_vert' || iconName === 'more_horiz';
+    });
+    return more.length === 1 ? more[0] : null;
+  }
 
+  const MENU = '[role="menu"], .mat-mdc-menu-panel, .mat-menu-panel';
+  const DIALOG = 'mat-dialog-container, [role="dialog"], [role="alertdialog"], dialog[open]';
+  const NOTICE = 'mat-snack-bar-container, [role="alert"], [role="status"]';
+  const SUCCESS_RE = /^(?:已(?:成功)?删除(?:了)?(?:该)?(?:对话|聊天|会话)|(?:对话|聊天|会话)已(?:成功)?删除|已刪除(?:對話|聊天)|(?:chat|conversation) (?:was |has been )?(?:successfully )?deleted\b|(?:チャット|会話)を削除しました|(?:채팅|대화).*삭제되었습니다)/i;
+
+  function overlays() {
+    const all = Array.from(document.querySelectorAll(MENU + ', ' + DIALOG));
+    // A Material container and its inner role="dialog" are one surface.
+    return all.filter((el) => !el.parentElement?.closest(MENU + ', ' + DIALOG));
+  }
+
+  function newOverlay(before, selector, previous) {
+    const active = overlays().filter((el) => el !== previous && isElementVisible(el));
+    if (!active.length) return null;
+    if (active.length !== 1 || before.has(active[0]) || !active[0].matches(selector)) {
+      throw new Error('overlay-conflict');
+    }
+    return active[0];
+  }
+
+  function menuBelongsTo(button, menu) {
+    const id = button.getAttribute('aria-controls');
+    const expanded = button.getAttribute('aria-expanded');
+    if (expanded === 'false') return false;
+    if (!id) {
+      return !!menu.closest('.cdk-overlay-pane, .cdk-overlay-container') &&
+        (expanded === 'true' || expanded === null);
+    }
+    const panel = document.getElementById(id);
+    return !!panel && (panel === menu || menu.contains(panel) ||
+      (panel.matches('.cdk-overlay-pane') && panel.contains(menu)));
+  }
+
+  function deleteItem(menu) {
+    const items = Array.from(menu.querySelectorAll('button, [role="menuitem"], .mat-mdc-menu-item'))
+      .filter(isElementVisible);
+    const matches = items.filter((item) => {
+      const icon = item.querySelector('mat-icon');
+      const name = icon?.getAttribute('fonticon') || icon?.getAttribute('data-mat-icon-name') || icon?.textContent;
+      const label = getCleanTextWithoutIcons(item) || item.getAttribute('aria-label');
+      return label ? DELETE_LABEL_RE.test(label.trim()) :
+        item.matches('[data-test-id="delete-button"]') && DELETE_ICON_NAMES.has(name?.trim().toLowerCase());
+    });
+    if (matches.length > 1) throw new Error('overlay-conflict');
+    if (matches.length && isButtonEnabled(matches[0])) return matches[0];
     return null;
   }
 
-  function findDeleteMenuItem() {
-    // Priority 1: Gemini's official test id.
-    const direct = Array.from(document.querySelectorAll('button[data-test-id="delete-button"]')).find(
-      (el) => isElementVisible(el) && isButtonEnabled(el) && !el.closest(`#${IDS.confirmOverlay}`)
-    );
-    if (direct) return direct;
+  function confirmButton(dialog, key) {
+    if (!dialog.matches('mat-dialog-container, dialog[open]') &&
+        !dialog.closest('.cdk-overlay-pane, .cdk-overlay-container, message-dialog')) return null;
+    const targetId = dialog.getAttribute('data-conversation-id');
+    if (targetId && normalizeId(targetId) !== key) return null;
+    const heading = dialog.querySelector('h1, h2, h3, [role="heading"], [mat-dialog-title], .mat-mdc-dialog-title');
+    const title = getCleanTextWithoutIcons(heading) || dialog.getAttribute('aria-label') ||
+      getCleanTextWithoutIcons(dialog);
+    if (!DELETE_CHAT_RE.test(title) || /\b(?:all|history)\b|全部|所有|历史记录|歷史記錄/i.test(title)) return null;
+    const buttons = Array.from(dialog.querySelectorAll('button')).filter((btn) =>
+      isElementVisible(btn) && isButtonEnabled(btn) &&
+      DELETE_LABEL_RE.test(getCleanTextWithoutIcons(btn)));
+    if (buttons.length > 1) throw new Error('overlay-conflict');
+    return buttons[0] || null;
+  }
 
-    // Priority 2: Look inside Angular Material overlay menus.
-    const menuItems = Array.from(
-      document.querySelectorAll(
-        '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container .mat-mdc-menu-item, [role="menu"] button'
-      )
-    ).filter((el) => isElementVisible(el) && isButtonEnabled(el) && !el.closest(`#${IDS.confirmOverlay}`));
+  function snapshotNotices() {
+    return new Map(Array.from(document.querySelectorAll(NOTICE), (el) => [el, el.textContent]));
+  }
 
-    // Match by Material icon name first (100% locale-independent).
-    for (const item of menuItems) {
-      const icons = item.querySelectorAll('mat-icon');
-      for (const icon of icons) {
-        const iconName = (
-          icon.getAttribute('fonticon') ||
-          icon.getAttribute('data-mat-icon-name') ||
-          icon.textContent ||
-          ''
-        )
-          .trim()
-          .toLowerCase();
-        if (DELETE_ICON_NAMES.has(iconName)) {
-          return item;
+  const ERROR_NOTICE_RE = /(?:无法删除|删除失败|出错|失败|error|failed|unable to delete|couldn'?t delete|something went wrong)/i;
+
+  async function removalConfirmed(target, before, dialog, path, hadOtherItems, signal) {
+    let acknowledged = false;
+    let stableSince = 0;
+    return waitFor(() => {
+      for (const [el, text] of snapshotNotices()) {
+        if (before.get(el) !== text && isElementVisible(el) && !el.closest(OWN_UI)) {
+          const msg = getCleanTextWithoutIcons(el);
+          if (ERROR_NOTICE_RE.test(msg)) throw new Error('delete-error-notice');
+          if (SUCCESS_RE.test(msg)) acknowledged = true;
         }
       }
-    }
-
-    // Match by exact multi-language label.
-    for (const item of menuItems) {
-      const label = getCleanTextWithoutIcons(item);
-      if (DELETE_LABEL_RE.test(label)) {
-        return item;
+      const allowedRoute = location.pathname === path ||
+        (routeId(path) === target.key && /^\/(?:u\/\d+\/)?app\/?$/.test(location.pathname));
+      if (!allowedRoute || overlays().some((el) => el !== dialog && isElementVisible(el))) {
+        throw new Error('overlay-conflict');
       }
-    }
-
-    return null;
-  }
-
-  function findConfirmDeleteButton() {
-    // Priority 1: Gemini's official test id.
-    const direct = Array.from(document.querySelectorAll('button[data-test-id="confirm-button"]')).find(
-      (el) => isElementVisible(el) && isButtonEnabled(el) && !el.closest(`#${IDS.confirmOverlay}`)
-    );
-    if (direct) return direct;
-
-    // Priority 2: Search buttons inside active native dialog containers.
-    const dialogs = Array.from(
-      document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"]')
-    ).filter((d) => isElementVisible(d) && d.id !== IDS.confirmOverlay && !d.closest(`#${IDS.confirmOverlay}`));
-
-    for (const dialog of dialogs) {
-      const buttons = Array.from(dialog.querySelectorAll('button')).filter(
-        (b) => isElementVisible(b) && isButtonEnabled(b)
-      );
-      for (const btn of buttons) {
-        const label = getCleanTextWithoutIcons(btn);
-        if (CANCEL_LABEL_RE.test(label)) continue;
-        if (CONFIRM_LABEL_RE.test(label)) {
-          return btn;
-        }
+      if (isElementVisible(dialog)) {
+        stableSince = 0;
+        return false;
       }
-    }
-
-    return null;
+      const remaining = getVisibleConversations(true);
+      if (remaining.some((item) => item.key === target.key)) {
+        stableSince = 0;
+        return false;
+      }
+      const sidebarAlive = Array.from(document.querySelectorAll(SIDEBAR)).some(isElementVisible);
+      if (!sidebarAlive) {
+        stableSince = 0;
+        return false;
+      }
+      if (acknowledged) {
+        stableSince ||= Date.now();
+        return Date.now() - stableSince >= 350;
+      }
+      // Fallback when Gemini does not show a snackbar: require stable absence with live list.
+      const listStable = hadOtherItems ? remaining.length > 0 : Array.from(document.querySelectorAll(LIST)).some(isElementVisible);
+      if (!listStable) {
+        stableSince = 0;
+        return false;
+      }
+      stableSince ||= Date.now();
+      return Date.now() - stableSince >= 900;
+    }, TIMING.removalTimeoutMs, signal);
   }
 
-  function hasNativeOverlayOpen() {
-    const dialogs = Array.from(
-      document.querySelectorAll('mat-dialog-container, .cdk-overlay-container [role="menu"], .cdk-overlay-container .mat-mdc-menu-panel')
-    ).filter((el) => isElementVisible(el) && !el.closest(`#${IDS.confirmOverlay}`));
-    return dialogs.length > 0;
-  }
-
-  async function dismissNativeOverlays() {
-    if (!hasNativeOverlayOpen()) return;
-
-    document.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true })
-    );
-    const backdrop = document.querySelector('.cdk-overlay-backdrop-showing');
-    if (backdrop instanceof HTMLElement) {
-      backdrop.click();
-    }
-    await waitFor(() => !hasNativeOverlayOpen(), 800);
-  }
-
-  async function deleteSingleConversation(target) {
-    await dismissNativeOverlays();
-
-    const live = findLiveConversationByKey(target.key);
-    if (!live) {
-      // Already absent from DOM.
-      return { status: 'already_gone' };
-    }
-
+  async function deleteSingleConversation(target, signal) {
+    const { key } = target;
+    const path = location.pathname;
+    const live = getVisibleConversations().find((item) => item.key === key);
+    if (!live) return 'missing';
     const { row, convEl } = live;
+    let button, menu, dialog;
+    let requested = false;
+    let submitted = false;
+
+    function verifyTarget() {
+      signal.throwIfAborted();
+      if (location.pathname !== path || !row.contains(convEl) || !isElementVisible(row) ||
+          !isElementVisible(convEl) || !row.closest(SIDEBAR) || getConversationKey(convEl, row) !== key ||
+          (button && (!row.contains(button) || !isButtonEnabled(button)))) {
+        throw new Error('target-changed');
+      }
+    }
+
     row.classList.add('gbd-deleting');
-
     try {
+      verifyTarget();
       row.scrollIntoView({ block: 'nearest', behavior: 'instant' });
-      await sleep(60);
-
-      // Reveal hover-mounted action buttons.
-      simulateHover(row);
-      simulateHover(convEl);
-
-      const actionsBtn = await waitFor(() => {
+      button = await waitFor(() => {
+        verifyTarget();
+        const existing = findActionsMenuButton(row);
+        if (existing) return existing;
         simulateHover(row);
+        if (row !== convEl) simulateHover(convEl);
         return findActionsMenuButton(row);
-      }, TIMING.actionsBtnTimeoutMs);
+      }, TIMING.actionsBtnTimeoutMs, signal);
+      if (!button) throw new Error('no-button');
 
-      if (!actionsBtn) {
-        throw new Error('找不到更多操作按钮');
+      const beforeMenu = new Set(overlays());
+      if ([...beforeMenu].some(isElementVisible) || button.getAttribute('aria-expanded') === 'true' ||
+          isElementVisible(document.getElementById(button.getAttribute('aria-controls') || ''))) {
+        throw new Error('overlay-conflict');
       }
-
-      // Open actions menu (with one retry in case hover animation delayed click readiness).
-      actionsBtn.click();
-      let deleteMenuItem = await waitFor(findDeleteMenuItem, 1200);
-      if (!deleteMenuItem) {
-        simulateHover(row);
-        actionsBtn.click();
-        deleteMenuItem = await waitFor(findDeleteMenuItem, TIMING.menuTimeoutMs);
-      }
-
-      if (!deleteMenuItem) {
-        throw new Error('菜单中找不到删除选项');
-      }
-
-      deleteMenuItem.click();
-
-      // Wait for either confirmation dialog button OR immediate removal (in case Gemini skips confirm).
-      const confirmOrGone = await waitFor(() => {
-        const confirmBtn = findConfirmDeleteButton();
-        if (confirmBtn) return { type: 'confirm', btn: confirmBtn };
-        if (!row.isConnected || !findLiveConversationByKey(target.key)) {
-          return { type: 'gone' };
+      verifyTarget();
+      button.click();
+      // Never toggle a slow-opening menu a second time.
+      let populatedAt = 0;
+      const item = await waitFor(() => {
+        verifyTarget();
+        const panel = newOverlay(beforeMenu, MENU);
+        if (!panel || !menuBelongsTo(button, panel)) return null;
+        if (menu && menu !== panel) throw new Error('overlay-conflict');
+        menu = panel;
+        const match = deleteItem(menu);
+        if (!match && menu.querySelector('[role="menuitem"], button') && !menu.matches('[aria-busy="true"]')) {
+          populatedAt ||= Date.now();
+          if (Date.now() - populatedAt >= 350) throw new Error('no-delete');
         }
-        return null;
-      }, TIMING.confirmTimeoutMs);
+        return match;
+      }, TIMING.menuTimeoutMs, signal);
+      if (!item) throw new Error(menu ? 'no-delete' : 'no-menu');
 
-      if (!confirmOrGone) {
-        throw new Error('未出现删除确认弹窗');
+      const beforeDialog = new Set(overlays());
+      if (newOverlay(beforeMenu, MENU) !== menu || !menuBelongsTo(button, menu) || deleteItem(menu) !== item) {
+        throw new Error('overlay-conflict');
       }
-
-      if (confirmOrGone.type === 'confirm') {
-        confirmOrGone.btn.click();
-        const removed = await waitFor(
-          () => !findConfirmDeleteButton() && (!row.isConnected || !findLiveConversationByKey(target.key)),
-          TIMING.removalTimeoutMs
-        );
-        if (!removed) {
-          throw new Error('等待对话从列表移除超时');
-        }
+      verifyTarget();
+      requested = true;
+      item.click();
+      const confirm = await waitFor(() => {
+        const candidate = newOverlay(beforeDialog, DIALOG, menu);
+        if (!candidate) return null;
+        const btn = confirmButton(candidate, key);
+        if (!btn) return null;
+        verifyTarget();
+        dialog = candidate;
+        return btn;
+      }, TIMING.confirmTimeoutMs, signal);
+      if (!confirm || newOverlay(beforeDialog, DIALOG, menu) !== dialog || confirmButton(dialog, key) !== confirm) {
+        throw new Error('no-confirm');
       }
-
-      return { status: 'deleted' };
+      const beforeSubmit = snapshotNotices();
+      const hadOtherItems = getVisibleConversations(true).some((item) => item.key !== key);
+      verifyTarget();
+      submitted = true;
+      confirm.click();
+      return await removalConfirmed(target, beforeSubmit, dialog, path, hadOtherItems, signal) ? 'deleted' : 'unknown';
+    } catch (err) {
+      if (signal.aborted) return submitted ? 'unknown' : 'cancelled';
+      if (err.message === 'no-delete') {
+        state.progress.reason = '菜单没有可用的删除项，请检查账号权限';
+        state.controller.abort();
+      }
+      if (err.message === 'overlay-conflict' || err.message === 'target-changed' || err.message === 'no-menu') {
+        state.progress.reason = '目标或菜单无法核实，请检查当前页面';
+        state.controller.abort();
+      }
+      return requested ? 'unknown' : 'failed';
     } finally {
-      if (row.isConnected) {
-        row.classList.remove('gbd-deleting');
+      row.classList.remove('gbd-deleting');
+      // Never send a document-wide Escape or click an arbitrary CDK backdrop.
+      if (!submitted && isElementVisible(dialog) && confirmButton(dialog, key)) {
+        const cancel = Array.from(dialog.querySelectorAll('button')).filter((btn) =>
+          isElementVisible(btn) && isButtonEnabled(btn) && CANCEL_LABEL_RE.test(getCleanTextWithoutIcons(btn)));
+        if (cancel.length === 1) cancel[0].click();
+      } else if (!requested && isElementVisible(menu) && menuBelongsTo(button, menu) &&
+                 getConversationKey(convEl, row) === key && row.contains(button)) {
+        button.click();
       }
     }
   }
 
-  async function runBatchDelete() {
-    if (state.isDeleting) return;
-
-    const visibleItems = getVisibleConversations();
-    const queue = visibleItems
-      .filter((item) => state.selectedKeys.has(item.key))
-      .map(({ key, title }) => ({ key, title }));
-
-    if (queue.length === 0) {
-      showToast('请先选择要删除的对话', 'warn');
-      return;
-    }
-
+  async function runBatchDelete(confirmedTargets) {
+    if (state.isDeleting || !confirmedTargets.length) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const path = location.pathname;
+    const total = confirmedTargets.length;
+    const counts = { deleted: 0, missing: 0, failed: 0, unknown: 0, cancelled: 0 };
+    const progress = { completed: 0, total, currentTitle: '' };
+    state.controller = controller;
+    state.progress = progress;
     state.isDeleting = true;
-    state.stopRequested = false;
-    state.progress = {
-      current: 0,
-      total: queue.length,
-      deleted: 0,
-      failed: 0,
-      currentTitle: '',
-    };
-
-    syncCheckboxesAndRows();
-    renderToolbar();
-
-    for (let i = 0; i < queue.length; i++) {
-      if (state.stopRequested) break;
-
-      const target = queue[i];
-      state.progress.current = i + 1;
-      state.progress.currentTitle = target.title;
-      renderToolbar();
-
+    try {
+      syncCheckboxesAndRows();
+      document.querySelector('#gbd-toolbar [data-gbd="stop"]')?.focus();
+      for (const target of confirmedTargets) {
+        if (signal.aborted) break;
+        if (location.pathname !== path) {
+          progress.reason = '页面已切换，请重新确认';
+          break;
+        }
+        progress.currentTitle = target.title;
+        renderToolbar();
+        const result = await deleteSingleConversation(target, signal);
+        counts[result]++;
+        if (result === 'deleted') state.selectedKeys.delete(target.key);
+        if (result === 'cancelled') break;
+        progress.completed++;
+        progress.currentTitle = '';
+        renderToolbar();
+        if (result === 'unknown' || signal.aborted) break;
+        if (progress.completed < total) {
+          try {
+            await sleep(TIMING.betweenItemsDelayMs, signal);
+          } catch {
+            break;
+          }
+        }
+      }
+    } catch {
+      controller.abort();
+      showToast('批次异常中止，请核对对话列表后再操作', 'warn');
+      return;
+    } finally {
+      state.isDeleting = false;
+      state.controller = null;
+      state.progress = null;
       try {
-        await deleteSingleConversation(target);
-        state.selectedKeys.delete(target.key);
-        state.progress.deleted += 1;
-      } catch (err) {
-        state.progress.failed += 1;
-        console.warn('[Gemini Batch Delete] Failed to delete conversation:', target.title, err);
-        await dismissNativeOverlays();
-      }
-
-      if (!state.stopRequested && i < queue.length - 1) {
-        await sleep(TIMING.betweenItemsDelayMs);
+        syncCheckboxesAndRows();
+      } catch {
+        exitSelectMode();
+        showToast('侧栏已变化，已退出多选，请核对结果', 'warn');
       }
     }
-
-    const { deleted, failed, total } = state.progress;
-    const wasStopped = state.stopRequested;
-
-    state.isDeleting = false;
-    state.stopRequested = false;
-
-    syncCheckboxesAndRows();
-    renderToolbar();
-
-    if (wasStopped) {
-      const remaining = total - deleted - failed;
-      showToast(`已停止：成功删除 ${deleted} 条，未处理 ${remaining} 条${failed > 0 ? `，失败 ${failed} 条` : ''}`, 'warn');
-    } else if (failed > 0) {
-      showToast(`批量删除完成：成功 ${deleted} 条，失败 ${failed} 条（失败项仍保留勾选）`, 'warn');
-    } else {
-      showToast(`已成功删除 ${deleted} 条对话`, 'success');
-    }
+    counts.cancelled = total - progress.completed;
+    const summary = [`已删除 ${counts.deleted} 条`];
+    if (counts.missing) summary.push(`未找到 ${counts.missing} 条`);
+    if (counts.failed) summary.push(`失败 ${counts.failed} 条`);
+    if (counts.unknown) summary.push('结果未知，请先核对');
+    if (progress.reason) summary.push(progress.reason);
+    if (counts.cancelled) summary.push(`已取消 ${counts.cancelled} 条`);
+    showToast(summary.join('，'), counts.deleted === total ? 'success' : 'warn');
   }
 
   // ---------------------------------------------------------------------------
@@ -1095,27 +1079,54 @@
   }
 
   function initObservers() {
-    const domObserver = new MutationObserver(() => {
-      scheduleSync();
+    const sidebarObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.target.closest(OWN_UI)) continue;
+        if (record.attributeName === 'class' && !record.target.matches(SIDEBAR + ', ' + TOGGLE)) continue;
+        if (record.type === 'childList' && [...record.addedNodes, ...record.removedNodes]
+          .every((node) => node instanceof Element && node.matches(OWN_UI))) continue;
+        scheduleSync();
+        break;
+      }
     });
 
-    if (document.body) {
-      domObserver.observe(document.body, {
-        childList: true,
-        subtree: true,
-      });
+    function watchSidebars() {
+      sidebarObserver.disconnect();
+      for (const root of document.querySelectorAll(SIDEBAR + ', ' + TOGGLE)) {
+        if (root.parentElement?.closest(SIDEBAR)) continue;
+        sidebarObserver.observe(root, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ['class', 'href', 'jslog', 'data-conversation-id', 'aria-expanded', 'hidden', 'aria-hidden'],
+        });
+      }
     }
+    watchSidebars();
 
-    const themeObserver = new MutationObserver(() => {
-      syncTheme();
+    // Only rebind when the SPA adds or removes a sidebar, not on each chat token.
+    const mounts = SIDEBAR + ', ' + TOGGLE;
+    const mountObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.target.closest(OWN_UI)) continue;
+        if ([...record.addedNodes, ...record.removedNodes].some((node) =>
+          node instanceof Element && !node.matches(OWN_UI) && (node.matches(mounts) || node.querySelector(mounts)))) {
+          watchSidebars();
+          scheduleSync();
+          break;
+        }
+      }
     });
-
-    if (document.body) {
-      themeObserver.observe(document.body, {
-        attributes: true,
-        attributeFilter: ['class', 'style', 'data-theme'],
-      });
+    mountObserver.observe(document.body, { childList: true, subtree: true });
+    const themeObserver = new MutationObserver(syncTheme);
+    for (const el of [document.documentElement, document.body]) {
+      themeObserver.observe(el, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
     }
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncTheme);
+    window.addEventListener('resize', scheduleSync);
+    document.addEventListener('transitionend', (event) => {
+      if (event.target.matches(SIDEBAR)) scheduleSync();
+    });
   }
 
   function initMessageBridge() {
@@ -1131,8 +1142,10 @@
 
   function bootstrap() {
     syncTheme();
-    document.addEventListener('click', onDocumentClickCapture, true);
-    document.addEventListener('keydown', onDocumentKeyDown, true);
+    for (const type of ['pointerdown', 'mousedown', 'click', 'auxclick']) {
+      window.addEventListener(type, onDocumentClickCapture, true);
+    }
+    window.addEventListener('keydown', onDocumentKeyDown, true);
     initObservers();
     initMessageBridge();
     ensureSidebarTrigger();
